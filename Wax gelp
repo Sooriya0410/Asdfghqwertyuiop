@@ -1,0 +1,1378 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Excel Column Carry-Over  (OLD  ->  NEW)
+=======================================
+
+You have two versions of the same Excel file:
+
+  * OLD version - contains EXTRA columns you filled in yourself
+                  (e.g. Result, Comments, Tester, Date ...)
+  * NEW version - the updated file (rows may be added / deleted / re-ordered,
+                  columns may be added / removed / re-ordered)
+
+This tool copies the selected columns from the OLD sheet into the NEW sheet.
+Rows are matched with one or more KEY columns (e.g. "Test Case ID"), never by
+row position, and columns are matched by HEADER NAME, never by column letter,
+so a different number / order of columns in OLD and NEW is fine.
+Every other column of the NEW sheet is left exactly as it is.
+
+What it does
+  * Extra columns (in OLD but not in NEW) are appended to the right of the
+    NEW sheet, with header, values, number format, cell formatting, column
+    width, hyperlinks, cell comments and simple drop-down lists.
+  * Columns that exist in NEW but are empty there (e.g. an empty "Result"
+    column in the new template) are detected and filled too.
+  * NEW rows that have no match in OLD can be highlighted (light yellow).
+  * A report sheet lists OLD rows that were NOT found in NEW (so no data is
+    lost silently) and NEW rows with no match.
+  * The result is saved as a separate file - your OLD and NEW files are
+    never modified.
+
+Runs 100 % offline: Python standard library (tkinter) + openpyxl only.
+No internet, no cloud services, no telemetry.
+
+Requirements : Python 3.8+,  pip install openpyxl
+Run          : python excel_column_carryover.py
+"""
+
+import os
+import re
+import sys
+import time
+import queue
+import threading
+import traceback
+import subprocess
+import warnings
+from copy import copy
+from collections import Counter
+from datetime import datetime, date, time as dtime
+
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox
+from tkinter.scrolledtext import ScrolledText
+
+try:
+    import openpyxl
+    from openpyxl.comments import Comment
+    from openpyxl.formula.translate import Translator
+    from openpyxl.styles import PatternFill, Font, Alignment
+    from openpyxl.utils import get_column_letter, column_index_from_string, range_boundaries
+    from openpyxl.worksheet.table import TableColumn
+except ImportError:  # pragma: no cover
+    _r = tk.Tk()
+    _r.withdraw()
+    messagebox.showerror("Missing package",
+                         "The 'openpyxl' package is required.\n\n"
+                         "Install it once with:\n    pip install openpyxl")
+    sys.exit(1)
+
+try:  # openpyxl >= 3.1
+    from openpyxl.worksheet.formula import ArrayFormula
+except Exception:  # pragma: no cover
+    class ArrayFormula:  # dummy so isinstance() checks keep working
+        pass
+
+# openpyxl warns about Excel features it cannot read (e.g. some extensions);
+# they are not relevant for this tool.
+warnings.filterwarnings("ignore", category=UserWarning, module="openpyxl")
+
+
+# =============================================================================
+#  Settings
+# =============================================================================
+APP_TITLE = "Excel Column Carry-Over  (OLD ➜ NEW)"
+SUPPORTED_EXT = (".xlsx", ".xlsm")
+REPORT_SHEET = "Carry_Over_Report"
+HEADER_SCAN_ROWS = 30
+NO_MATCH_COLOR = "FFFFF2CC"          # light yellow for NEW rows without match
+
+_ID_HINT = re.compile(r"(^|[^a-z])(id|key|code|ref|identifier|tc|req)([^a-z]|$)", re.I)
+_SERIAL_HINT = re.compile(r"^\s*(s\.?\s*no|sl\.?\s*no|sr\.?\s*no|serial|#|index|row)\b", re.I)
+_NUMERIC = re.compile(r"^\s*[-+]?\d+(\.\d+)?\s*$")
+
+
+# =============================================================================
+#  Small helpers
+# =============================================================================
+def is_formula(v):
+    return isinstance(v, ArrayFormula) or (isinstance(v, str) and len(v) > 1 and v.startswith("="))
+
+
+def is_blank(v):
+    return v is None or (isinstance(v, str) and not v.strip())
+
+
+def norm_value(v, ignore_case=True, squash_spaces=True):
+    """Normalise a cell value so that e.g. 101, 101.0, '101 ' and ' 101' match."""
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        s = "TRUE" if v else "FALSE"
+    elif isinstance(v, int):
+        s = str(v)
+    elif isinstance(v, float):
+        s = str(int(v)) if v.is_integer() else format(v, ".12g")
+    elif isinstance(v, datetime):
+        s = v.date().isoformat() if v.time() == dtime(0) else v.isoformat(sep=" ")
+    elif isinstance(v, (date, dtime)):
+        s = v.isoformat()
+    else:
+        s = str(v)
+    if squash_spaces:
+        s = " ".join(s.split())          # trims and collapses spaces / newlines / tabs
+    if ignore_case:
+        s = s.casefold()
+    return s
+
+
+def header_key(text):
+    """Header comparison key: case-, space- and punctuation-insensitive.
+    'Test Case-ID', 'test case id' and 'TestCaseID' all give 'testcaseid'."""
+    return "".join(ch for ch in str(text).casefold() if ch.isalnum())
+
+
+def cell_at(rows, r, c):
+    """Value at 1-based (row, col) of a list-of-tuples sheet, None if outside."""
+    if 1 <= r <= len(rows):
+        row = rows[r - 1]
+        if 1 <= c <= len(row):
+            return row[c - 1]
+    return None
+
+
+def used_extent(rows):
+    """(last used row, last used column) of a list-of-tuples sheet."""
+    last_r = last_c = 0
+    for r, row in enumerate(rows, start=1):
+        for c in range(len(row), 0, -1):
+            if not is_blank(row[c - 1]):
+                last_r = r
+                if c > last_c:
+                    last_c = c
+                break
+    return last_r, last_c
+
+
+def check_extension(path):
+    ext = os.path.splitext(path)[1].lower()
+    if ext == ".xls":
+        raise ValueError("The old binary .xls format is not supported.\n"
+                         "Open the file in Excel and use File > Save As > .xlsx")
+    if ext not in SUPPORTED_EXT:
+        raise ValueError(f"Unsupported file type '{ext}'. Use .xlsx or .xlsm files.")
+    return ext
+
+
+def list_sheets(path):
+    check_extension(path)
+    wb = openpyxl.load_workbook(path, read_only=True)
+    try:
+        return [ws.title for ws in wb.worksheets]      # chart sheets excluded
+    finally:
+        wb.close()
+
+
+def read_sheet_values(path, sheet, data_only=True):
+    """Fast read-only load of all values of one sheet -> list of row tuples.
+    data_only=True  -> formula results (as last calculated/saved by Excel)
+    data_only=False -> formula text"""
+    wb = openpyxl.load_workbook(path, read_only=True, data_only=data_only)
+    try:
+        if sheet not in wb.sheetnames:
+            raise ValueError(f"Sheet '{sheet}' not found in {os.path.basename(path)}")
+        ws = wb[sheet]
+        if not hasattr(ws, "iter_rows"):
+            raise ValueError(f"'{sheet}' is a chart sheet, not a data sheet.")
+        try:
+            ws.reset_dimensions()          # don't trust the stored sheet size
+        except AttributeError:
+            pass
+        rows = [tuple(r) for r in ws.iter_rows(values_only=True)]
+    finally:
+        wb.close()
+    while rows and all(is_blank(v) for v in rows[-1]):
+        rows.pop()
+    return rows
+
+
+class Lazy:
+    """Loads something only the first time it is needed."""
+    def __init__(self, loader):
+        self._loader = loader
+        self._value = None
+        self._done = False
+
+    def __call__(self):
+        if not self._done:
+            self._value = self._loader()
+            self._done = True
+        return self._value
+
+
+def copy_style(src, dst):
+    if src.has_style:
+        dst.font = copy(src.font)
+        dst.fill = copy(src.fill)
+        dst.border = copy(src.border)
+        dst.alignment = copy(src.alignment)
+        dst.protection = copy(src.protection)
+        dst.number_format = src.number_format
+
+
+def safe_text_write(cell, value):
+    """Write a value without letting text that starts with '=' become a formula."""
+    cell.value = value
+    if isinstance(value, str) and value.startswith("="):
+        cell.data_type = "s"
+
+
+def get_col_width(ws, col):
+    for dim in list(ws.column_dimensions.values()):
+        try:
+            lo = dim.min or column_index_from_string(dim.index)
+            hi = dim.max or lo
+        except Exception:
+            continue
+        if lo <= col <= hi and dim.width:
+            return dim.width
+    return None
+
+
+def set_col_width(ws, col, width):
+    """Set a column width without creating overlapping <col> ranges."""
+    for dim in list(ws.column_dimensions.values()):
+        try:
+            lo = dim.min or column_index_from_string(dim.index)
+            hi = dim.max or lo
+        except Exception:
+            continue
+        if lo <= col <= hi:
+            if lo == hi:
+                dim.width = width
+            return          # covered by a multi-column range: leave it alone
+    ws.column_dimensions[get_column_letter(col)].width = width
+
+
+def _literal_formula(f):
+    return f is None or str(f).startswith('"') or bool(_NUMERIC.match(str(f)))
+
+
+# =============================================================================
+#  Sheet model used for the preview / selection in the GUI
+# =============================================================================
+class ColInfo:
+    __slots__ = ("col", "letter", "display", "key", "raw", "count")
+
+    def __init__(self, col, display, key, raw, count):
+        self.col = col
+        self.letter = get_column_letter(col)
+        self.display = display
+        self.key = key
+        self.raw = raw
+        self.count = count          # number of non-empty data cells
+
+    def __repr__(self):
+        return f"ColInfo({self.letter}, {self.display!r}, key={self.key!r}, n={self.count})"
+
+
+def build_columns(header_vals, col_counts, side):
+    """Turn a header row into a list of ColInfo (unique display + match keys)."""
+    max_c = max(len(header_vals), max(col_counts, default=0))
+    cols, seen = [], {}
+    for c in range(1, max_c + 1):
+        raw = header_vals[c - 1] if c - 1 < len(header_vals) else None
+        text = "" if raw is None else str(raw).strip()
+        k = header_key(text)
+        count = col_counts.get(c, 0)
+        if not k:
+            if count == 0:
+                continue                         # no header and no data: ignore
+            letter = get_column_letter(c)
+            # blank headers are never matched between files (positions differ)
+            cols.append(ColInfo(c, f"[no header, col {letter}]",
+                                f"__blank_{side}_{letter}", raw, count))
+            continue
+        display = " ".join(text.split())
+        n = seen.get(k, 0) + 1
+        seen[k] = n
+        if n > 1:                                # duplicate header names
+            k = f"{k}#{n}"
+            display = f"{display} ({n})"
+        cols.append(ColInfo(c, display, k, raw, count))
+    return cols
+
+
+class SheetTable:
+    def __init__(self, path, sheet, rows, side):
+        self.path, self.sheet, self.rows, self.side = path, sheet, rows, side
+        self.header_row = 1
+        self.columns = []
+        self.by_key = {}
+        self._data = []
+        self.last_col = used_extent(rows)[1]
+
+    def detect_header_row(self):
+        best_r, best_n = 1, -1
+        for r in range(1, min(HEADER_SCAN_ROWS, len(self.rows)) + 1):
+            n = sum(1 for v in self.rows[r - 1]
+                    if isinstance(v, str) and v.strip() and not _NUMERIC.match(v))
+            if n > best_n:
+                best_r, best_n = r, n
+        return best_r
+
+    def set_header_row(self, hr):
+        self.header_row = hr
+        header_vals = list(self.rows[hr - 1]) if 1 <= hr <= len(self.rows) else []
+        counts = Counter()
+        for row in self.rows[hr:]:
+            for i, v in enumerate(row):
+                if not is_blank(v):
+                    counts[i + 1] += 1
+        self.columns = build_columns(header_vals, counts, self.side)
+        self.by_key = {c.key: c for c in self.columns}
+        self._data = [(r, self.rows[r - 1]) for r in range(hr + 1, len(self.rows) + 1)
+                      if any(not is_blank(v) for v in self.rows[r - 1])]
+
+    def data_rows(self):
+        return self._data
+
+    def n_data_rows(self):
+        return len(self._data)
+
+
+def match_new_col(oc, new_t):
+    """NEW column with the same header as OLD column `oc` (or None).
+    A header-less OLD column matches the 'Old column X' header this tool writes,
+    so running the tool again on its own output does not add the column twice."""
+    nc = new_t.by_key.get(oc.key)
+    if nc is None and oc.key.startswith("__blank_"):
+        nc = new_t.by_key.get(header_key(f"Old column {oc.letter}"))
+    return nc
+
+
+def _keys_of(table, cols, ic, sq):
+    out = []
+    for _, row in table.data_rows():
+        k = tuple(norm_value(row[c - 1] if c - 1 < len(row) else None, ic, sq) for c in cols)
+        if any(k):
+            out.append(k)
+    return out
+
+
+def preview_stats(old_t, new_t, pairs, ic=True, sq=True):
+    ok = _keys_of(old_t, [p[0].col for p in pairs], ic, sq)
+    nk = _keys_of(new_t, [p[1].col for p in pairs], ic, sq)
+    oc, nc = Counter(ok), Counter(nk)
+    matched = sum(min(oc[k], nc[k]) for k in nc)
+    return dict(old_rows=len(ok), old_unique=len(oc), new_rows=len(nk), new_unique=len(nc),
+                matched=matched, new_only=len(nk) - matched, old_only=len(ok) - matched)
+
+
+def suggest_key(old_t, new_t, common):
+    """Pick the common column that best identifies a row (unique + filled)."""
+    best, best_score = None, -1.0
+    n_new = max(new_t.n_data_rows(), 1)
+    for oc, nc in common:
+        vals = [v for v in (norm_value(row[nc.col - 1] if nc.col - 1 < len(row) else None)
+                            for _, row in new_t.data_rows()) if v]
+        ovals = [v for v in (norm_value(row[oc.col - 1] if oc.col - 1 < len(row) else None)
+                             for _, row in old_t.data_rows()) if v]
+        if not vals or not ovals:
+            continue
+        uniq = len(set(vals)) / len(vals)
+        ouniq = len(set(ovals)) / len(ovals)
+        fill = len(vals) / n_new
+        overlap = len(set(vals) & set(ovals)) / max(len(set(vals)), 1)
+        score = uniq * fill * (0.5 + 0.5 * ouniq) * (0.3 + 0.7 * overlap)
+        if all(_NUMERIC.match(v) for v in vals):
+            score *= 0.6                    # running numbers are weak keys
+        if _SERIAL_HINT.match(nc.display):
+            score *= 0.5
+        elif _ID_HINT.search(nc.display):
+            score += 0.05
+        if score > best_score:
+            best, best_score = (oc, nc), score
+    return best
+
+
+# =============================================================================
+#  The actual carry-over (no GUI code - can also be called from a script)
+# =============================================================================
+def carry_over(p, log=print):
+    """
+    p = dict(
+        old_path, old_sheet, old_header_row,
+        new_path, new_sheet, new_header_row,
+        out_path,
+        keys      = [dict(old_col, new_col, old_key, new_key, display), ...],
+        transfer  = [dict(old_col, key, display, new_col or None, new_key or None), ...],
+        options   = dict(ignore_case, squash_spaces, keep_existing,
+                         copy_format, highlight_unmatched, add_report))
+    Returns a summary dict.
+    """
+    t0 = time.time()
+    o = p["options"]
+    ic, sq = o["ignore_case"], o["squash_spaces"]
+    hr_old, hr_new = p["old_header_row"], p["new_header_row"]
+    new_ext = check_extension(p["new_path"])
+    check_extension(p["old_path"])
+    out_ext = os.path.splitext(p["out_path"])[1].lower()
+    if out_ext != new_ext:
+        raise ValueError(f"The output file must be {new_ext} (same type as the NEW file).")
+
+    # ---------------------------------------------------------------- load
+    log("Reading NEW sheet values ...")
+    new_vals = read_sheet_values(p["new_path"], p["new_sheet"], data_only=False)
+    new_cached = Lazy(lambda: read_sheet_values(p["new_path"], p["new_sheet"], data_only=True))
+    old_cached = Lazy(lambda: read_sheet_values(p["old_path"], p["old_sheet"], data_only=True))
+
+    log("Loading NEW workbook (this is the one that gets written) ...")
+    new_wb = openpyxl.load_workbook(p["new_path"], keep_vba=(new_ext == ".xlsm"))
+    ws_new = new_wb[p["new_sheet"]]
+    log("Loading OLD workbook ...")
+    old_wb = openpyxl.load_workbook(p["old_path"])
+    ws_old = old_wb[p["old_sheet"]]
+
+    def old_value(r, c):
+        """-> (value, formula_text). Formula cells give their last calculated value."""
+        cell = ws_old.cell(row=r, column=c)
+        v = cell.value
+        if cell.data_type == "f" or isinstance(v, ArrayFormula):
+            cv = cell_at(old_cached(), r, c)
+            if cv is not None:
+                return cv, None
+            text = v.text if isinstance(v, ArrayFormula) else v
+            return None, text
+        return v, None
+
+    def new_value(r, c):
+        v = cell_at(new_vals, r, c)
+        if is_formula(v):
+            cv = cell_at(new_cached(), r, c)
+            return cv if cv is not None else v
+        return v
+
+    # ------------------------------------- make sure the files did not change
+    def verify(side, header_value, col, expected_key):
+        k = header_key("" if header_value is None else header_value)
+        exp = expected_key.split("#")[0]
+        ok = (k == "") if exp.startswith("__blank_") else (k == exp)
+        if not ok:
+            raise RuntimeError(
+                f"The {side} sheet header in column {get_column_letter(col)} is now "
+                f"'{header_value}'.\nThe file seems to have changed since it was loaded - "
+                f"please re-select the sheet and try again.")
+
+    for k in p["keys"]:
+        verify("OLD", old_value(hr_old, k["old_col"])[0], k["old_col"], k["old_key"])
+        verify("NEW", new_value(hr_new, k["new_col"]), k["new_col"], k["new_key"])
+    for t in p["transfer"]:
+        verify("OLD", old_value(hr_old, t["old_col"])[0], t["old_col"], t["key"])
+        if t.get("new_col"):
+            verify("NEW", new_value(hr_new, t["new_col"]), t["new_col"], t["new_key"])
+
+    # ---------------------------------------------------- target columns
+    new_last_r, new_last_c = used_extent(new_vals)
+    new_last_r = max(new_last_r, hr_new)
+    next_col = new_last_c + 1
+    targets = []
+    for t in p["transfer"]:
+        if t.get("new_col"):
+            targets.append(dict(old_col=t["old_col"], new_col=t["new_col"], created=False,
+                                display=t["display"], written=0, kept=0))
+        else:
+            targets.append(dict(old_col=t["old_col"], new_col=next_col, created=True,
+                                display=t["display"], written=0, kept=0))
+            next_col += 1
+    created = [t for t in targets if t["created"]]
+    for t in targets:
+        t["letter"] = get_column_letter(t["new_col"])
+        where = "new column" if t["created"] else "existing column"
+        log(f"  '{t['display']}'  OLD {get_column_letter(t['old_col'])}  ->  NEW {t['letter']} ({where})")
+
+    # header cells of the new columns
+    ref_hdr = ws_new.cell(row=hr_new, column=new_last_c) if new_last_c else None
+    for t in created:
+        src = ws_old.cell(row=hr_old, column=t["old_col"])
+        dst = ws_new.cell(row=hr_new, column=t["new_col"])
+        hv = old_value(hr_old, t["old_col"])[0]
+        if is_blank(hv):
+            hv = f"Old column {get_column_letter(t['old_col'])}"
+        safe_text_write(dst, hv)
+        if o["copy_format"] and src.has_style:
+            copy_style(src, dst)
+        elif ref_hdr is not None and ref_hdr.has_style:
+            copy_style(ref_hdr, dst)
+        w = get_col_width(ws_old, t["old_col"])
+        if w:
+            set_col_width(ws_new, t["new_col"], w)
+
+    # ---------------------------------------------------- index OLD rows
+    key_old = [k["old_col"] for k in p["keys"]]
+    key_new = [k["new_col"] for k in p["keys"]]
+    old_index = {}
+    old_blank_key_rows = []          # OLD rows with data in carried columns but no key
+    formula_keys = 0
+    for r in range(hr_old + 1, ws_old.max_row + 1):
+        raw_key = []
+        for c in key_old:
+            v, f = old_value(r, c)
+            if v is None and f is not None:
+                v = f
+                formula_keys += 1
+            raw_key.append(v)
+        nk = tuple(norm_value(v, ic, sq) for v in raw_key)
+        if not any(nk):
+            if any(not is_blank(old_value(r, t["old_col"])[0]) or old_value(r, t["old_col"])[1]
+                   for t in targets):
+                old_blank_key_rows.append(r)
+            continue
+        old_index.setdefault(nk, []).append((r, raw_key))
+
+    old_dupes = {k: v for k, v in old_index.items() if len(v) > 1}
+    log(f"OLD: {sum(len(v) for v in old_index.values())} rows with a key "
+        f"({len(old_index)} unique)")
+
+    # ---------------------------------------------------- walk NEW rows
+    used = {k: 0 for k in old_index}
+    matched, new_unmatched, new_blank_key = 0, [], 0
+    new_seen = Counter()
+    new_raw = {}
+    formula_values = 0
+    fill = PatternFill(fill_type="solid", start_color=NO_MATCH_COLOR, end_color=NO_MATCH_COLOR)
+
+    for r in range(hr_new + 1, new_last_r + 1):
+        row = new_vals[r - 1] if r - 1 < len(new_vals) else ()
+        if all(is_blank(v) for v in row):
+            continue
+        raw_key = [new_value(r, c) for c in key_new]
+        nk = tuple(norm_value(v, ic, sq) for v in raw_key)
+        if not any(nk):
+            new_blank_key += 1
+            continue
+        new_seen[nk] += 1
+        new_raw.setdefault(nk, raw_key)
+        bucket = old_index.get(nk)
+        if not bucket or used[nk] >= len(bucket):
+            new_unmatched.append((r, raw_key))
+            if o["highlight_unmatched"]:
+                for t in targets:
+                    dst = ws_new.cell(row=r, column=t["new_col"])
+                    if is_blank(dst.value):
+                        dst.fill = copy(fill)
+            continue
+
+        old_r = bucket[used[nk]][0]
+        used[nk] += 1
+        matched += 1
+
+        for t in targets:
+            src = ws_old.cell(row=old_r, column=t["old_col"])
+            dst = ws_new.cell(row=r, column=t["new_col"])
+            val, ftext = old_value(old_r, t["old_col"])
+            write_formula = False
+            if val is None and ftext is not None:
+                # formula that was never calculated: move it to the new position
+                try:
+                    val = Translator(ftext, origin=src.coordinate).translate_formula(dst.coordinate)
+                except Exception:
+                    val = ftext
+                write_formula = True
+                formula_values += 1
+
+            if is_blank(val):
+                if t["created"] and o["copy_format"] and src.has_style and is_blank(dst.value):
+                    copy_style(src, dst)
+                continue
+            if o["keep_existing"] and not is_blank(dst.value):
+                if dst.value != val:
+                    t["kept"] += 1
+                continue
+
+            if write_formula:
+                dst.value = val
+            else:
+                safe_text_write(dst, val)
+            dst.number_format = src.number_format
+            if o["copy_format"]:
+                copy_style(src, dst)
+            if src.hyperlink is not None:
+                try:
+                    dst.hyperlink = copy(src.hyperlink)
+                except Exception:
+                    pass
+            if src.comment is not None:
+                try:
+                    cm = Comment(src.comment.text, src.comment.author or "")
+                    cm.width, cm.height = src.comment.width, src.comment.height
+                    dst.comment = cm
+                except Exception:
+                    pass
+            t["written"] += 1
+
+    # OLD rows that were not used = data that could not be carried over
+    old_unmatched = []
+    for nk, bucket in old_index.items():
+        for old_r, raw_key in bucket[used[nk]:]:
+            vals = [old_value(old_r, t["old_col"]) for t in targets]
+            if any(not is_blank(v) or f for v, f in vals):
+                old_unmatched.append((old_r, raw_key, [v if v is not None else f for v, f in vals]))
+    old_unmatched.sort()
+    for old_r in old_blank_key_rows:
+        vals = [old_value(old_r, t["old_col"]) for t in targets]
+        old_unmatched.append((old_r, ["(blank key)"] * len(key_old),
+                              [v if v is not None else f for v, f in vals]))
+    new_dupes = {tuple(str(x) for x in new_raw[k]): n for k, n in new_seen.items() if n > 1}
+
+    # ------------------------------------------- drop-downs, filter, tables
+    data_first, data_last = hr_new + 1, max(new_last_r, hr_new + 1)
+    dv_skipped = 0
+    for t in created:
+        for dv in list(ws_old.data_validations.dataValidation):
+            try:
+                hit = any(rg.min_col <= t["old_col"] <= rg.max_col for rg in dv.sqref.ranges)
+            except Exception:
+                hit = False
+            if not hit:
+                continue
+            if not (_literal_formula(dv.formula1) and _literal_formula(dv.formula2)):
+                dv_skipped += 1          # refers to cells/names that may not exist in NEW
+                continue
+            ndv = copy(dv)
+            ndv.sqref = f"{t['letter']}{data_first}:{t['letter']}{data_last}"
+            ws_new.add_data_validation(ndv)
+    if dv_skipped:
+        log(f"Note: {dv_skipped} drop-down list(s) refer to cell ranges and were not copied.")
+
+    if created:
+        first_new, last_new = created[0]["new_col"], created[-1]["new_col"]
+        _extend_tables_and_filter(ws_new, hr_new, first_new, last_new, log)
+
+    # ------------------------------------------------------------- report
+    key_names = [k["display"] for k in p["keys"]]
+    tr_names = [t["display"] for t in targets]
+    summary = dict(
+        out_path=p["out_path"], seconds=0.0, matched=matched,
+        new_unmatched=len(new_unmatched), old_unmatched=len(old_unmatched),
+        new_blank_key=new_blank_key, old_dupes=len(old_dupes), new_dupes=len(new_dupes),
+        formula_values=formula_values, formula_keys=formula_keys,
+        columns=[(t["display"], t["letter"], t["created"], t["written"], t["kept"]) for t in targets],
+    )
+    if o["add_report"]:
+        _write_report(new_wb, p, summary, key_names, tr_names, old_unmatched, new_unmatched,
+                      old_dupes, new_dupes)
+
+    # --------------------------------------------------------------- save
+    log("Saving ...")
+    try:
+        new_wb.save(p["out_path"])
+    except PermissionError:
+        raise PermissionError(f"Cannot write:\n{p['out_path']}\n\n"
+                              "The file is probably open in Excel. Close it and try again.")
+    finally:
+        try:
+            old_wb.close()
+            new_wb.close()
+        except Exception:
+            pass
+    summary["seconds"] = time.time() - t0
+    return summary
+
+
+def _extend_tables_and_filter(ws, header_row, first_new, last_new, log):
+    """Grow an Excel Table / AutoFilter so it includes the appended columns."""
+    try:
+        # NB: ws.tables.items() returns (name, ref-string); values() gives Table objects
+        tables = [(getattr(t, "displayName", None) or getattr(t, "name", "?"), t)
+                  for t in ws.tables.values()]
+    except Exception:
+        tables = []
+    for name, tbl in tables:
+        try:
+            min_c, min_r, max_c, max_r = range_boundaries(tbl.ref)
+            if min_r != header_row or max_c != first_new - 1 or not tbl.headerRowCount:
+                log(f"Note: Excel table '{name}' ({tbl.ref}) was not extended - "
+                    f"resize it in Excel (Table Design > Resize Table) if needed.")
+                continue
+            names = {str(c.name).casefold() for c in tbl.tableColumns}
+            next_id = max((c.id for c in tbl.tableColumns), default=0) + 1
+            for col in range(first_new, last_new + 1):
+                cell = ws.cell(row=header_row, column=col)
+                base = str(cell.value) if not is_blank(cell.value) else f"Column{next_id}"
+                nm, i = base, 2
+                while nm.casefold() in names:
+                    nm, i = f"{base}{i}", i + 1
+                if cell.value != nm:
+                    safe_text_write(cell, nm)        # table headers must be unique text
+                names.add(nm.casefold())
+                tbl.tableColumns.append(TableColumn(id=next_id, name=nm))
+                next_id += 1
+            last_letter = get_column_letter(last_new)
+            tbl.ref = f"{get_column_letter(min_c)}{min_r}:{last_letter}{max_r}"
+            if tbl.autoFilter is not None and tbl.autoFilter.ref:
+                a_c, a_r, _, a_r2 = range_boundaries(tbl.autoFilter.ref)
+                tbl.autoFilter.ref = f"{get_column_letter(a_c)}{a_r}:{last_letter}{a_r2}"
+            log(f"Excel table '{name}' extended to {tbl.ref}")
+        except Exception as e:  # never fail the whole run because of a table
+            log(f"Note: could not extend table '{name}': {e}")
+
+    try:
+        if ws.auto_filter is not None and ws.auto_filter.ref:
+            min_c, min_r, max_c, max_r = range_boundaries(ws.auto_filter.ref)
+            if min_r == header_row and max_c == first_new - 1:
+                ws.auto_filter.ref = (f"{get_column_letter(min_c)}{min_r}:"
+                                      f"{get_column_letter(last_new)}{max_r}")
+                log(f"AutoFilter extended to {ws.auto_filter.ref}")
+    except Exception:
+        pass
+
+
+def _write_report(wb, p, s, key_names, tr_names, old_unmatched, new_unmatched,
+                  old_dupes, new_dupes):
+    if REPORT_SHEET in wb.sheetnames:
+        del wb[REPORT_SHEET]
+    ws = wb.create_sheet(REPORT_SHEET)
+    bold = Font(bold=True)
+    head_fill = PatternFill(fill_type="solid", start_color="FFD9E1F2", end_color="FFD9E1F2")
+
+    ws["A1"] = "Column carry-over report"
+    ws["A1"].font = Font(bold=True, size=14)
+    info = [
+        ("Created", datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+        ("OLD file", p["old_path"]),
+        ("OLD sheet / header row", f"{p['old_sheet']}  /  row {p['old_header_row']}"),
+        ("NEW file", p["new_path"]),
+        ("NEW sheet / header row", f"{p['new_sheet']}  /  row {p['new_header_row']}"),
+        ("Key column(s)", ", ".join(key_names)),
+        ("Carried column(s)", ", ".join(f"{n} -> col {l} ({w} values)" for n, l, _, w, _ in s["columns"])),
+        ("Rows matched", s["matched"]),
+        ("NEW rows with no match in OLD", s["new_unmatched"]),
+        ("OLD rows NOT found in NEW (values not carried)", s["old_unmatched"]),
+        ("Duplicate keys in OLD / NEW", f"{s['old_dupes']} / {s['new_dupes']}  (matched in order of appearance)"),
+    ]
+    kept = sum(c[4] for c in s["columns"])
+    if kept:
+        info.append(("Different values kept in NEW (keep-existing option)", kept))
+    r = 3
+    for k, v in info:
+        ws.cell(row=r, column=1, value=k).font = bold
+        safe_text_write(ws.cell(row=r, column=2), v)
+        r += 1
+
+    def section(title, headers, data):
+        nonlocal r
+        r += 1
+        ws.cell(row=r, column=1, value=title).font = Font(bold=True, size=12)
+        r += 1
+        for c, h in enumerate(headers, start=1):
+            cell = ws.cell(row=r, column=c, value=h)
+            cell.font, cell.fill = bold, head_fill
+        r += 1
+        if not data:
+            ws.cell(row=r, column=1, value="(none)")
+            r += 1
+        for row in data:
+            for c, v in enumerate(row, start=1):
+                safe_text_write(ws.cell(row=r, column=c), v)
+            r += 1
+
+    section("OLD rows NOT found in NEW  -  their values were NOT carried over",
+            ["OLD row"] + key_names + tr_names,
+            [[old_r] + list(k) + list(v) for old_r, k, v in old_unmatched])
+    section("NEW rows with no match in OLD  -  carried columns left empty",
+            ["NEW row"] + key_names,
+            [[new_r] + list(k) for new_r, k in new_unmatched])
+    if old_dupes or new_dupes:
+        dup_rows = [["OLD", ", ".join(str(x) for x in v[0][1]), len(v)] for v in old_dupes.values()]
+        dup_rows += [["NEW", " | ".join(k), n] for k, n in new_dupes.items()]
+        section("Duplicate keys (rows matched 1st-to-1st, 2nd-to-2nd ...)",
+                ["File", "Key", "Count"], dup_rows)
+
+    ws.column_dimensions["A"].width = 46
+    for c in range(2, 3 + len(key_names) + len(tr_names)):
+        ws.column_dimensions[get_column_letter(c)].width = 24
+    for row in ws.iter_rows(min_row=3, max_row=3 + len(info)):
+        row[1].alignment = Alignment(wrap_text=False)
+
+
+# =============================================================================
+#  GUI
+# =============================================================================
+def open_path(path):
+    if sys.platform.startswith("win"):
+        os.startfile(path)                                   # noqa
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", path])
+    else:
+        subprocess.Popen(["xdg-open", path])
+
+
+class App(tk.Tk):
+    SIDES = ("old", "new")
+
+    def __init__(self):
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry("1120x820")
+        self.minsize(940, 680)
+
+        self.q = queue.Queue()
+        self.busy = False
+        self.tables = {"old": None, "new": None}
+        self.key_items = []          # [(old ColInfo, new ColInfo)]
+        self.tr_items = []           # [(old ColInfo, new ColInfo or None, preselect)]
+        self.last_output = None
+        self._out_confirmed = None
+        self._lockable = []
+
+        self.path_var = {s: tk.StringVar() for s in self.SIDES}
+        self.sheet_var = {s: tk.StringVar() for s in self.SIDES}
+        self.hdr_var = {s: tk.StringVar(value="1") for s in self.SIDES}
+        self.info_var = {s: tk.StringVar(value="") for s in self.SIDES}
+        self.sheet_cb = {}
+        self.out_var = tk.StringVar()
+        self.status_var = tk.StringVar(value="Select the OLD and the NEW Excel file.")
+        self.match_var = tk.StringVar(value="")
+        self.tr_var = tk.StringVar(value="")
+
+        self.opt = {
+            "ignore_case": tk.BooleanVar(value=True),
+            "squash_spaces": tk.BooleanVar(value=True),
+            "keep_existing": tk.BooleanVar(value=False),
+            "copy_format": tk.BooleanVar(value=True),
+            "highlight_unmatched": tk.BooleanVar(value=True),
+            "add_report": tk.BooleanVar(value=True),
+        }
+        self.opt["ignore_case"].trace_add("write", lambda *a: self._update_match_info())
+        self.opt["squash_spaces"].trace_add("write", lambda *a: self._update_match_info())
+
+        self._build_ui()
+        self.after(100, self._poll_queue)
+
+    # ------------------------------------------------------------- layout
+    def _lock(self, widget, normal_state="normal"):
+        self._lockable.append((widget, normal_state))
+        return widget
+
+    def _build_ui(self):
+        pad = dict(padx=6, pady=3)
+        main = ttk.Frame(self, padding=8)
+        main.pack(fill="both", expand=True)
+
+        # ---- files
+        ff = ttk.LabelFrame(main, text=" Files ", padding=6)
+        ff.pack(fill="x")
+        ff.columnconfigure(1, weight=1)
+        self._file_block(ff, "old", 0, "OLD Excel\n(has the extra columns)")
+        ttk.Separator(ff).grid(row=2, column=0, columnspan=7, sticky="ew", pady=4)
+        self._file_block(ff, "new", 3, "NEW Excel\n(updated version)")
+
+        # ---- column lists
+        mid = ttk.Frame(main)
+        mid.pack(fill="both", expand=True, pady=(8, 0))
+        mid.columnconfigure(0, weight=2, uniform="m")
+        mid.columnconfigure(1, weight=3, uniform="m")
+        mid.rowconfigure(0, weight=1)
+
+        kf = ttk.LabelFrame(mid, text=" 1) Match rows using these column(s)  (click to select) ",
+                            padding=6)
+        kf.grid(row=0, column=0, sticky="nsew", padx=(0, 4))
+        kf.rowconfigure(0, weight=1)
+        kf.columnconfigure(0, weight=1)
+        self.key_lb = self._lock(tk.Listbox(kf, selectmode=tk.MULTIPLE, exportselection=False,
+                                            activestyle="none", height=10))
+        self.key_lb.grid(row=0, column=0, sticky="nsew")
+        ks = ttk.Scrollbar(kf, orient="vertical", command=self.key_lb.yview)
+        ks.grid(row=0, column=1, sticky="ns")
+        self.key_lb.config(yscrollcommand=ks.set)
+        self.key_lb.bind("<<ListboxSelect>>", lambda e: self._update_match_info())
+        kb = ttk.Frame(kf)
+        kb.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self._lock(ttk.Button(kb, text="Suggest key", command=self._suggest_key)).pack(side="left")
+        self._lock(ttk.Button(kb, text="Clear", command=lambda: (self.key_lb.selection_clear(0, "end"),
+                                                                 self._update_match_info()))
+                   ).pack(side="left", padx=4)
+        ttk.Label(kf, textvariable=self.match_var, wraplength=380, justify="left",
+                  foreground="#1f3864").grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        tf = ttk.LabelFrame(mid, text=" 2) Columns to carry over from OLD  (★ = extra / empty in NEW) ",
+                            padding=6)
+        tf.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+        tf.rowconfigure(0, weight=1)
+        tf.columnconfigure(0, weight=1)
+        self.tr_lb = self._lock(tk.Listbox(tf, selectmode=tk.MULTIPLE, exportselection=False,
+                                           activestyle="none", height=10))
+        self.tr_lb.grid(row=0, column=0, sticky="nsew")
+        ts = ttk.Scrollbar(tf, orient="vertical", command=self.tr_lb.yview)
+        ts.grid(row=0, column=1, sticky="ns")
+        self.tr_lb.config(yscrollcommand=ts.set)
+        self.tr_lb.bind("<<ListboxSelect>>", lambda e: self._update_tr_info())
+        tb = ttk.Frame(tf)
+        tb.grid(row=1, column=0, columnspan=2, sticky="ew", pady=(4, 0))
+        self._lock(ttk.Button(tb, text="Select ★ only", command=self._select_extras)).pack(side="left")
+        self._lock(ttk.Button(tb, text="Select all",
+                              command=lambda: (self.tr_lb.selection_set(0, "end"), self._update_tr_info()))
+                   ).pack(side="left", padx=4)
+        self._lock(ttk.Button(tb, text="Clear",
+                              command=lambda: (self.tr_lb.selection_clear(0, "end"), self._update_tr_info()))
+                   ).pack(side="left")
+        ttk.Label(tf, textvariable=self.tr_var, wraplength=560, justify="left",
+                  foreground="#1f3864").grid(row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        # ---- options
+        of = ttk.LabelFrame(main, text=" Options ", padding=6)
+        of.pack(fill="x", pady=(8, 0))
+        opts = [
+            ("ignore_case", "Ignore upper/lower case in key values"),
+            ("squash_spaces", "Ignore extra spaces / line breaks in key values"),
+            ("keep_existing", "Keep values already in NEW (only fill empty cells)"),
+            ("copy_format", "Copy cell formatting (colour, font, borders) from OLD"),
+            ("highlight_unmatched", "Highlight NEW rows that have no match in OLD"),
+            ("add_report", f"Add a '{REPORT_SHEET}' sheet to the output"),
+        ]
+        for i, (k, txt) in enumerate(opts):
+            self._lock(ttk.Checkbutton(of, text=txt, variable=self.opt[k])).grid(
+                row=i // 2, column=i % 2, sticky="w", padx=6, pady=1)
+
+        # ---- output + run
+        rf = ttk.Frame(main)
+        rf.pack(fill="x", pady=(8, 0))
+        rf.columnconfigure(1, weight=1)
+        ttk.Label(rf, text="Save result as:").grid(row=0, column=0, sticky="w", **pad)
+        self._lock(ttk.Entry(rf, textvariable=self.out_var)).grid(row=0, column=1, sticky="ew", **pad)
+        self._lock(ttk.Button(rf, text="Browse…", command=self._browse_out)).grid(row=0, column=2, **pad)
+
+        bf = ttk.Frame(main)
+        bf.pack(fill="x", pady=(4, 0))
+        self.run_btn = self._lock(ttk.Button(bf, text="▶  Carry over columns", command=self._run))
+        self.run_btn.pack(side="left", padx=6, ipadx=10, ipady=3)
+        self.open_btn = ttk.Button(bf, text="Open result", state="disabled",
+                                   command=lambda: self._open(self.last_output))
+        self.open_btn.pack(side="left", padx=4)
+        self.folder_btn = ttk.Button(bf, text="Open folder", state="disabled",
+                                     command=lambda: self._open(os.path.dirname(self.last_output)))
+        self.folder_btn.pack(side="left", padx=4)
+        self.pb = ttk.Progressbar(bf, mode="indeterminate", length=160)
+        self.pb.pack(side="right", padx=6)
+        ttk.Label(bf, textvariable=self.status_var).pack(side="right", padx=6)
+
+        # ---- log
+        lf = ttk.LabelFrame(main, text=" Log ", padding=4)
+        lf.pack(fill="both", expand=True, pady=(8, 0))
+        self.log_txt = ScrolledText(lf, height=7, state="disabled", wrap="word",
+                                    font=("Consolas", 9) if sys.platform.startswith("win") else None)
+        self.log_txt.pack(fill="both", expand=True)
+
+    def _file_block(self, parent, side, row, label):
+        pad = dict(padx=6, pady=3)
+        ttk.Label(parent, text=label, font=("TkDefaultFont", 9, "bold")).grid(
+            row=row, column=0, rowspan=2, sticky="nw", **pad)
+        e = self._lock(ttk.Entry(parent, textvariable=self.path_var[side]))
+        e.grid(row=row, column=1, columnspan=5, sticky="ew", **pad)
+        e.bind("<Return>", lambda ev, s=side: self._load_sheet_list(s))
+        self._lock(ttk.Button(parent, text="Browse…", command=lambda s=side: self._browse(s))).grid(
+            row=row, column=6, **pad)
+
+        f = ttk.Frame(parent)
+        f.grid(row=row + 1, column=1, columnspan=6, sticky="ew")
+        ttk.Label(f, text="Sheet:").pack(side="left", padx=(6, 2))
+        cb = self._lock(ttk.Combobox(f, textvariable=self.sheet_var[side], state="readonly", width=34),
+                        "readonly")
+        cb.pack(side="left")
+        cb.bind("<<ComboboxSelected>>", lambda ev, s=side: self._load_sheet(s))
+        self.sheet_cb[side] = cb
+        ttk.Label(f, text="Header row:").pack(side="left", padx=(16, 2))
+        sp = self._lock(ttk.Spinbox(f, from_=1, to=100000, width=6, textvariable=self.hdr_var[side],
+                                    command=lambda s=side: self._header_changed(s)))
+        sp.pack(side="left")
+        sp.bind("<Return>", lambda ev, s=side: self._header_changed(s))
+        sp.bind("<FocusOut>", lambda ev, s=side: self._header_changed(s))
+        self._lock(ttk.Button(f, text="Auto-detect", command=lambda s=side: self._auto_header(s))).pack(
+            side="left", padx=4)
+        ttk.Label(f, textvariable=self.info_var[side], foreground="#555").pack(side="left", padx=10)
+
+    # ---------------------------------------------------- threading helpers
+    def _poll_queue(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    self._append_log(payload)
+                elif kind == "call":
+                    fn, arg = payload
+                    fn(arg)
+        except queue.Empty:
+            pass
+        self.after(100, self._poll_queue)
+
+    def _bg(self, func, on_done, busy_text="Working…"):
+        if self.busy:
+            return
+        self._set_busy(True, busy_text)
+
+        def finish_ok(result):
+            self._set_busy(False)
+            on_done(result)
+
+        def finish_err(err):
+            self._set_busy(False)
+            exc, tb = err
+            self._append_log("ERROR: " + str(exc))
+            if not isinstance(exc, (ValueError, PermissionError, RuntimeError, KeyError)):
+                self._append_log(tb)
+            messagebox.showerror("Error", str(exc), parent=self)
+
+        def worker():
+            try:
+                res = func()
+                self.q.put(("call", (finish_ok, res)))
+            except Exception as exc:
+                self.q.put(("call", (finish_err, (exc, traceback.format_exc()))))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_busy(self, busy, text="Ready"):
+        self.busy = busy
+        self.status_var.set(text if busy else "Ready")
+        for w, normal in self._lockable:
+            try:
+                w.configure(state="disabled" if busy else normal)
+            except tk.TclError:
+                pass
+        if busy:
+            self.pb.start(12)
+            self.configure(cursor="watch")
+        else:
+            self.pb.stop()
+            self.configure(cursor="")
+
+    def log(self, msg):                       # thread-safe
+        self.q.put(("log", msg))
+
+    def _append_log(self, msg):
+        self.log_txt.configure(state="normal")
+        self.log_txt.insert("end", f"[{datetime.now():%H:%M:%S}] {msg}\n")
+        self.log_txt.see("end")
+        self.log_txt.configure(state="disabled")
+
+    # ----------------------------------------------------------- loading
+    def _browse(self, side):
+        p = filedialog.askopenfilename(
+            parent=self, title=f"Select the {side.upper()} Excel file",
+            filetypes=[("Excel files", "*.xlsx *.xlsm"), ("All files", "*.*")])
+        if p:
+            self.path_var[side].set(os.path.normpath(p))
+            self._load_sheet_list(side)
+
+    def _load_sheet_list(self, side):
+        path = self.path_var[side].get().strip().strip('"')
+        if not path:
+            return
+        self.path_var[side].set(path)
+        if not os.path.isfile(path):
+            messagebox.showerror("File not found", path, parent=self)
+            return
+        self.tables[side] = None
+        self.info_var[side].set("")
+        self.sheet_cb[side].configure(values=[])
+        self.sheet_var[side].set("")
+        self._refresh_lists()
+        self._bg(lambda: list_sheets(path), lambda names: self._sheets_loaded(side, path, names),
+                 f"Reading sheet names ({side.upper()})…")
+
+    def _sheets_loaded(self, side, path, names):
+        if not names:
+            messagebox.showerror("No sheets", "No worksheets found in this file.", parent=self)
+            return
+        self.sheet_cb[side].configure(values=names)
+        other = "new" if side == "old" else "old"
+        other_sheet = self.sheet_var[other].get()
+        self.sheet_var[side].set(other_sheet if other_sheet in names else names[0])
+        self._append_log(f"{side.upper()} file: {path}  ({len(names)} sheet(s))")
+        if side == "new":
+            base, ext = os.path.splitext(path)
+            self.out_var.set(base + "_updated" + ext)
+            self._out_confirmed = None
+        self._load_sheet(side)
+
+    def _load_sheet(self, side):
+        path, sheet = self.path_var[side].get(), self.sheet_var[side].get()
+        if not path or not sheet:
+            return
+        self.tables[side] = None
+        self._refresh_lists()
+        self._bg(lambda: read_sheet_values(path, sheet, data_only=True),
+                 lambda rows: self._sheet_loaded(side, path, sheet, rows),
+                 f"Reading sheet '{sheet}' ({side.upper()})…")
+
+    def _sheet_loaded(self, side, path, sheet, rows):
+        t = SheetTable(path, sheet, rows, side)
+        hr = t.detect_header_row()
+        t.set_header_row(hr)
+        self.hdr_var[side].set(str(hr))
+        self.tables[side] = t
+        self._update_sheet_info(side)
+        self._append_log(f"{side.upper()} sheet '{sheet}': header row {hr} (auto-detected), "
+                         f"{len(t.columns)} columns, {t.n_data_rows()} data rows")
+        self._refresh_lists()
+
+    def _update_sheet_info(self, side):
+        t = self.tables[side]
+        self.info_var[side].set("" if t is None else
+                                f"{len(t.columns)} columns, {t.n_data_rows()} data rows")
+
+    def _header_changed(self, side):
+        t = self.tables[side]
+        if t is None or self.busy:
+            return
+        try:
+            hr = int(str(self.hdr_var[side].get()).strip())
+        except ValueError:
+            hr = t.header_row
+        hr = max(1, min(hr, max(1, len(t.rows))))
+        self.hdr_var[side].set(str(hr))
+        if hr == t.header_row:
+            return
+        t.set_header_row(hr)
+        self._update_sheet_info(side)
+        self._refresh_lists()
+
+    def _auto_header(self, side):
+        t = self.tables[side]
+        if t is None:
+            return
+        self.hdr_var[side].set(str(t.detect_header_row()))
+        self._header_changed(side)
+
+    # ------------------------------------------------------- column lists
+    def _refresh_lists(self):
+        self.key_lb.delete(0, "end")
+        self.tr_lb.delete(0, "end")
+        self.key_items, self.tr_items = [], []
+        o, n = self.tables["old"], self.tables["new"]
+        if not (o and n):
+            self.match_var.set("Load both the OLD and the NEW sheet.")
+            self.tr_var.set("")
+            return
+
+        self.key_items = [(oc, n.by_key[oc.key]) for oc in o.columns if oc.key in n.by_key]
+        for oc, nc in self.key_items:
+            self.key_lb.insert("end", f"{oc.display}      [OLD {oc.letter} | NEW {nc.letter}]")
+
+        for oc in o.columns:
+            nc = match_new_col(oc, n)
+            if nc is None:
+                label, pre = f"★ {oc.display}      [OLD {oc.letter}]  - EXTRA, will be added", True
+            elif nc.count == 0 and oc.count > 0:
+                label, pre = (f"★ {oc.display}      [OLD {oc.letter} → NEW {nc.letter}]  "
+                              f"- empty in NEW, will be filled"), True
+            else:
+                label, pre = (f"   {oc.display}      [OLD {oc.letter} → NEW {nc.letter}]  "
+                              f"- in both files"), False
+            if oc.count == 0:
+                label += "  (empty in OLD)"
+            self.tr_items.append((oc, nc, pre))
+            self.tr_lb.insert("end", label)
+            if pre:
+                self.tr_lb.itemconfig("end", foreground="#0b5394")
+
+        if not self.key_items:
+            self.match_var.set("⚠ OLD and NEW have no column header in common - check the "
+                               "header row numbers.")
+        self._select_extras()
+        self._suggest_key(quiet=True)
+
+    def _select_extras(self):
+        self.tr_lb.selection_clear(0, "end")
+        for i, (_, _, pre) in enumerate(self.tr_items):
+            if pre:
+                self.tr_lb.selection_set(i)
+        self._update_tr_info()
+
+    def _suggest_key(self, quiet=False):
+        o, n = self.tables["old"], self.tables["new"]
+        if not (o and n and self.key_items):
+            return
+        best = suggest_key(o, n, self.key_items)
+        self.key_lb.selection_clear(0, "end")
+        if best:
+            idx = self.key_items.index(best)
+            self.key_lb.selection_set(idx)
+            self.key_lb.see(idx)
+            if not quiet:
+                self._append_log(f"Suggested key column: {best[0].display}")
+        self._update_match_info()
+
+    def _selected_keys(self):
+        return [self.key_items[i] for i in self.key_lb.curselection()]
+
+    def _selected_transfer(self):
+        return [self.tr_items[i] for i in self.tr_lb.curselection()]
+
+    def _update_match_info(self):
+        o, n = self.tables["old"], self.tables["new"]
+        pairs = self._selected_keys()
+        if not (o and n):
+            return
+        if not pairs:
+            self.match_var.set("Select the column(s) that identify a row, e.g. a Test Case ID.")
+            return
+        s = preview_stats(o, n, pairs, self.opt["ignore_case"].get(), self.opt["squash_spaces"].get())
+        txt = (f"OLD: {s['old_rows']} rows ({s['old_unique']} unique keys)   "
+               f"NEW: {s['new_rows']} rows ({s['new_unique']} unique)\n"
+               f"→ {s['matched']} matched,  {s['new_only']} only in NEW,  {s['old_only']} only in OLD")
+        if s["old_unique"] < s["old_rows"] or s["new_unique"] < s["new_rows"]:
+            txt += ("\n⚠ Duplicate keys - add another key column, otherwise duplicates are "
+                    "matched in order of appearance.")
+        if s["new_rows"] and s["matched"] == 0:
+            txt += "\n⚠ Nothing matches - wrong key column or header row?"
+        self.match_var.set(txt)
+
+    def _update_tr_info(self):
+        n = self.tables["new"]
+        sel = self._selected_transfer()
+        if not sel:
+            self.tr_var.set("Select the column(s) to copy from OLD to NEW.")
+            return
+        new_cols = [oc.display for oc, nc, _ in sel if nc is None]
+        fill_cols = [oc.display for oc, nc, _ in sel if nc is not None]
+        parts = []
+        if new_cols and n is not None:
+            parts.append(f"{len(new_cols)} new column(s) will be added after NEW column "
+                         f"{get_column_letter(max(n.last_col, 1))}: {', '.join(new_cols)}")
+        if fill_cols:
+            parts.append(f"{len(fill_cols)} existing NEW column(s) will get OLD values: "
+                         f"{', '.join(fill_cols)}")
+        self.tr_var.set("\n".join(parts))
+
+    # ------------------------------------------------------------- run
+    def _browse_out(self):
+        new_path = self.path_var["new"].get()
+        ext = os.path.splitext(new_path)[1].lower() if new_path else ".xlsx"
+        ext = ext if ext in SUPPORTED_EXT else ".xlsx"
+        cur = self.out_var.get()
+        p = filedialog.asksaveasfilename(
+            parent=self, title="Save result as", defaultextension=ext,
+            initialdir=os.path.dirname(cur) if cur else None,
+            initialfile=os.path.basename(cur) if cur else None,
+            filetypes=[("Excel file", "*" + ext)])
+        if p:
+            p = os.path.normpath(p)
+            self.out_var.set(p)
+            self._out_confirmed = p
+
+    def _run(self):
+        o, n = self.tables["old"], self.tables["new"]
+        if not (o and n):
+            messagebox.showwarning("Not ready", "Load the OLD and the NEW sheet first.", parent=self)
+            return
+        self._header_changed("old")
+        self._header_changed("new")
+        keys, tr = self._selected_keys(), self._selected_transfer()
+        if not keys:
+            messagebox.showwarning("No key", "Select at least one key column (box 1).", parent=self)
+            return
+        if not tr:
+            messagebox.showwarning("Nothing to copy", "Select at least one column to carry over (box 2).",
+                                   parent=self)
+            return
+
+        out = self.out_var.get().strip().strip('"')
+        new_ext = os.path.splitext(n.path)[1].lower()
+        if not out:
+            self._browse_out()
+            out = self.out_var.get().strip()
+            if not out:
+                return
+        if not os.path.splitext(out)[1]:
+            out += new_ext
+        if os.path.splitext(out)[1].lower() != new_ext:
+            messagebox.showerror("Output type",
+                                 f"The output must be a {new_ext} file, like the NEW file.", parent=self)
+            return
+        out = os.path.abspath(out)
+        self.out_var.set(out)
+        same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+        if same(out, o.path):
+            messagebox.showerror("Output", "The output file cannot be the OLD file.", parent=self)
+            return
+        if same(out, n.path):
+            if not messagebox.askyesno("Overwrite NEW file?",
+                                       "The result will OVERWRITE the NEW file itself.\n\nContinue?",
+                                       parent=self):
+                return
+        elif os.path.exists(out) and not (self._out_confirmed and same(out, self._out_confirmed)):
+            if not messagebox.askyesno("Overwrite?", f"{out}\n\nalready exists. Overwrite it?",
+                                       parent=self):
+                return
+        if not os.path.isdir(os.path.dirname(out)):
+            messagebox.showerror("Output", "The output folder does not exist.", parent=self)
+            return
+
+        params = dict(
+            old_path=o.path, old_sheet=o.sheet, old_header_row=o.header_row,
+            new_path=n.path, new_sheet=n.sheet, new_header_row=n.header_row,
+            out_path=out,
+            keys=[dict(old_col=oc.col, new_col=nc.col, old_key=oc.key, new_key=nc.key,
+                       display=oc.display) for oc, nc in keys],
+            transfer=[dict(old_col=oc.col, key=oc.key, display=oc.display,
+                           new_col=nc.col if nc else None, new_key=nc.key if nc else None)
+                      for oc, nc, _ in tr],
+            options={k: v.get() for k, v in self.opt.items()},
+        )
+        self._append_log("-" * 60)
+        self._append_log(f"Key: {', '.join(k['display'] for k in params['keys'])}")
+        self._bg(lambda: carry_over(params, log=self.log), self._run_done, "Carrying over columns…")
+
+    def _run_done(self, s):
+        self.last_output = s["out_path"]
+        self.open_btn.configure(state="normal")
+        self.folder_btn.configure(state="normal")
+        lines = [f"Saved: {s['out_path']}",
+                 f"Rows matched: {s['matched']}",
+                 f"NEW rows with no match in OLD: {s['new_unmatched']}",
+                 f"OLD rows NOT found in NEW (values not carried): {s['old_unmatched']}"]
+        if s["new_blank_key"]:
+            lines.append(f"NEW rows with an empty key (skipped): {s['new_blank_key']}")
+        if s["old_dupes"] or s["new_dupes"]:
+            lines.append(f"Duplicate keys OLD/NEW: {s['old_dupes']}/{s['new_dupes']} "
+                         f"(matched in order of appearance)")
+        if s["formula_values"]:
+            lines.append(f"{s['formula_values']} formula(s) had no saved result and were copied "
+                         f"as formulas - check them in Excel.")
+        lines.append("Columns:")
+        for name, letter, created, written, kept in s["columns"]:
+            extra = f", {kept} different NEW values kept" if kept else ""
+            lines.append(f"   {name} → column {letter} ({'added' if created else 'existing'}): "
+                         f"{written} values{extra}")
+        lines.append(f"Done in {s['seconds']:.1f} s")
+        for ln in lines:
+            self._append_log(ln)
+        msg = "\n".join(lines)
+        if s["old_unmatched"] and self.opt["add_report"].get():
+            msg += f"\n\nSee sheet '{REPORT_SHEET}' for the rows that were not carried over."
+        messagebox.showinfo("Finished", msg, parent=self)
+
+    def _open(self, path):
+        if path and os.path.exists(path):
+            try:
+                open_path(path)
+            except Exception as e:
+                messagebox.showerror("Open", str(e), parent=self)
+
+
+def main():
+    if sys.platform.startswith("win"):
+        try:                                   # sharp fonts on high-DPI screens
+            import ctypes
+            ctypes.windll.shcore.SetProcessDpiAwareness(1)
+        except Exception:
+            pass
+    app = App()
+    app.mainloop()
+
+
+if __name__ == "__main__":
+    main()
